@@ -1,5 +1,5 @@
 // src/App.jsx
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 // Asumo que la ruta a ThemeContext y THEMES es correcta.
 // Si useTheme y THEMES no se exportan de './contexts/ThemeContext', necesitarás ajustar esto.
 import { ThemeProvider, useTheme, THEMES } from './contexts/ThemeContext'; 
@@ -14,8 +14,10 @@ import MetricsWidget from './features/metrics/MetricsWidget';
 import SavingsGoals from './features/savings/SavingsGoals';
 import PomodoroTimer from './features/pomodoro/PomodoroTimer';
 import ChallengeSystem from './features/challenges/ChallengeSystem';
+import DataSyncPanel from './features/settings/DataSyncPanel';
 import WeeklyRetrospective from './features/retrospective/WeeklyRetrospective';
 import './App.css';
+import { sendStateToAndroidBridge, syncStateToEndpoint } from './services/androidBridge';
 
 // Componente de notificación mejorado
 const Notification = ({ message, type, onClose }) => {
@@ -217,12 +219,37 @@ function App() {
   const [pointTransactions, setPointTransactions] = useState(() => {
     const saved = localStorage.getItem('doorsuffer_pointTransactions');
     if (saved) {
-      try { return JSON.parse(saved); } 
+      try { return JSON.parse(saved); }
       catch(e) { console.error("Failed to parse pointTransactions from localStorage", e); return []; }
     }
     return [];
   });
   const [notification, setNotification] = useState(null);
+  const [androidSyncConfig, setAndroidSyncConfig] = useState(() => {
+    const defaultConfig = {
+      endpoint: 'http://127.0.0.1:18080/doorsuffer/sync',
+      enabled: false,
+      autoSync: false,
+    };
+    const saved = localStorage.getItem('doorsuffer_androidSyncConfig');
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        return { ...defaultConfig, ...parsed };
+      } catch (error) {
+        console.error('Failed to parse androidSyncConfig from localStorage', error);
+      }
+    }
+    return defaultConfig;
+  });
+  const [lastSyncStatus, setLastSyncStatus] = useState(() => {
+    const saved = localStorage.getItem('doorsuffer_lastSyncStatus');
+    if (saved) {
+      try { return JSON.parse(saved); }
+      catch (error) { console.error('Failed to parse lastSyncStatus from localStorage', error); }
+    }
+    return null;
+  });
 
   const notify = useCallback((message, type = 'info') => {
     setNotification({ message, type, id: Date.now() });
@@ -233,20 +260,71 @@ function App() {
       new window.Notification("Doorsuffer", { body: message, tag: type });
     }
   }, []);
+
+  const stateSnapshot = useMemo(() => ({
+    dailyGoals,
+    penalties,
+    points,
+    pointTransactions,
+    socialMediaTime,
+  }), [dailyGoals, penalties, points, pointTransactions, socialMediaTime]);
   
   const addPointTransaction = useCallback((amount, description) => {
     const transaction = { id: Date.now().toString(), amount, description, timestamp: new Date().toISOString() };
     setPointTransactions(prev => [...prev, transaction]);
   }, []);
   
-  const handleLinkGoalToChallenge = useCallback((challengeId, goalId) => {
-    notify(`Meta vinculada al desafío (ID: ${challengeId}) correctamente.`, 'success');
-  }, [notify]);
-
   const handleAddPoints = useCallback((amount, description) => {
-    setPoints(prev => Math.max(0, prev + amount)); 
+    setPoints(prev => Math.max(0, prev + amount));
     addPointTransaction(amount, description);
   }, [addPointTransaction]);
+
+  const updateAndroidSyncConfig = useCallback((partialConfig) => {
+    setAndroidSyncConfig(prev => ({ ...prev, ...partialConfig }));
+  }, []);
+
+  const syncWithAndroid = useCallback(async (reason = 'manual', { silent = false } = {}) => {
+    const payload = {
+      version: 1,
+      reason,
+      generatedAt: new Date().toISOString(),
+      data: stateSnapshot,
+    };
+
+    const status = {
+      timestamp: new Date().toISOString(),
+      reason,
+      viaBridge: false,
+      endpoint: androidSyncConfig.enabled ? 'pending' : 'disabled',
+      error: null,
+    };
+
+    status.viaBridge = sendStateToAndroidBridge(payload);
+
+    if (androidSyncConfig.enabled) {
+      if (!androidSyncConfig.endpoint) {
+        status.endpoint = 'missing-endpoint';
+        status.error = 'Configura un endpoint de sincronización válido.';
+        setLastSyncStatus(status);
+        if (!silent) throw new Error(status.error);
+        return status;
+      }
+
+      try {
+        await syncStateToEndpoint(androidSyncConfig.endpoint, payload);
+        status.endpoint = 'success';
+      } catch (error) {
+        status.endpoint = 'error';
+        status.error = error.message;
+        setLastSyncStatus(status);
+        if (!silent) throw error;
+        return status;
+      }
+    }
+
+    setLastSyncStatus(status);
+    return status;
+  }, [androidSyncConfig, stateSnapshot]);
 
   const requestNotificationPermission = useCallback(async () => {
     if ("Notification" in window) {
@@ -282,10 +360,22 @@ function App() {
   useEffect(() => localStorage.setItem('doorsuffer_penalties', JSON.stringify(penalties)), [penalties]);
   useEffect(() => localStorage.setItem('doorsuffer_points', points.toString()), [points]);
   useEffect(() => localStorage.setItem('doorsuffer_pointTransactions', JSON.stringify(pointTransactions)), [pointTransactions]);
+  useEffect(() => localStorage.setItem('doorsuffer_androidSyncConfig', JSON.stringify(androidSyncConfig)), [androidSyncConfig]);
+  useEffect(() => {
+    if (lastSyncStatus) localStorage.setItem('doorsuffer_lastSyncStatus', JSON.stringify(lastSyncStatus));
+    else localStorage.removeItem('doorsuffer_lastSyncStatus');
+  }, [lastSyncStatus]);
 
-  useEffect(() => { 
+  useEffect(() => {
     const earnedTime = dailyGoals.reduce((total, goal) => (goal.completed && goal.rewardType === 'socialTime' ? total + (Number(goal.rewardAmount) || 0) : total), 0);
-    const timePenaltyAmount = penalties.reduce((total, penalty) => (penalty.type === 'socialTime' && !penalty.isCommitment ? total + (Number(penalty.amount) || 0) : total), 0); // Solo penalizaciones inmediatas de tiempo social
+    const timePenaltyAmount = penalties.reduce((total, penalty) => {
+      if (penalty.type !== 'socialTime') return total;
+      const amount = Number(penalty.amount) || 0;
+      if (penalty.isCommitment) {
+        return penalty.penaltyApplied ? total + amount : total;
+      }
+      return total + amount;
+    }, 0);
     const netTime = Math.max(0, earnedTime - timePenaltyAmount);
     const previousTime = parseInt(localStorage.getItem('doorsuffer_socialMediaTime') || '0', 10);
     if (netTime !== previousTime) {
@@ -294,6 +384,20 @@ function App() {
         localStorage.setItem('doorsuffer_socialMediaTime', netTime.toString());
     }
   }, [dailyGoals, penalties, notify]);
+
+  useEffect(() => {
+    sendStateToAndroidBridge({
+      version: 1,
+      reason: 'state-change',
+      generatedAt: new Date().toISOString(),
+      data: stateSnapshot,
+    });
+  }, [stateSnapshot]);
+
+  useEffect(() => {
+    if (!androidSyncConfig.enabled || !androidSyncConfig.autoSync) return;
+    syncWithAndroid('auto', { silent: true }).catch(() => {});
+  }, [androidSyncConfig.autoSync, androidSyncConfig.enabled, androidSyncConfig.endpoint, stateSnapshot, syncWithAndroid]);
 
   // MODIFICACIÓN DE applyPenalty
   const applyPenalty = useCallback((penaltyData) => {
@@ -433,6 +537,53 @@ function App() {
     setPenalties(prevPenalties => prevPenalties.filter(p => p.id !== penaltyId));
     notify('Compromiso eliminado.', 'info');
   }, [notify]);
+
+  const handleDataImport = useCallback((importedData) => {
+    if (!importedData || typeof importedData !== 'object') {
+      throw new Error('Los datos importados no tienen el formato esperado.');
+    }
+
+    if (Array.isArray(importedData.dailyGoals)) {
+      setDailyGoals(importedData.dailyGoals);
+    }
+
+    if (Array.isArray(importedData.penalties)) {
+      setPenalties(importedData.penalties.map(penalty => ({
+        ...penalty,
+        penaltyApplied: Boolean(penalty.penaltyApplied),
+      })));
+    }
+
+    if (typeof importedData.points === 'number') {
+      const sanitizedPoints = Math.max(0, Math.floor(importedData.points));
+      setPoints(sanitizedPoints);
+    }
+
+    if (Array.isArray(importedData.pointTransactions)) {
+      setPointTransactions(importedData.pointTransactions);
+    }
+
+    if (typeof importedData.socialMediaTime === 'number') {
+      const sanitizedTime = Math.max(0, Math.floor(importedData.socialMediaTime));
+      setSocialMediaTime(sanitizedTime);
+      localStorage.setItem('doorsuffer_socialMediaTime', sanitizedTime.toString());
+    }
+
+    if (typeof importedData.totalCompletedGoals === 'number') {
+      const sanitizedTotal = Math.max(0, Math.floor(importedData.totalCompletedGoals));
+      setTotalCompletedGoals(sanitizedTotal);
+      localStorage.setItem('doorsuffer_totalCompletedGoals', sanitizedTotal.toString());
+    }
+
+    if (typeof importedData.showPomodoro === 'boolean') {
+      setShowPomodoro(importedData.showPomodoro);
+      localStorage.setItem('doorsuffer_showPomodoro', importedData.showPomodoro ? 'true' : 'false');
+    }
+
+    syncWithAndroid('import', { silent: true }).catch(() => {});
+  }, [setDailyGoals, setPenalties, setPoints, setPointTransactions, setSocialMediaTime, setTotalCompletedGoals, setShowPomodoro, syncWithAndroid]);
+
+  const handleManualSyncRequest = useCallback(() => syncWithAndroid('manual'), [syncWithAndroid]);
 
   const resetDailyGoals = useCallback(() => {
     setDailyGoals(prevGoals => prevGoals.map(goal => ({ ...goal, completed: false })));
@@ -581,8 +732,8 @@ function App() {
       case 'metrics':
         return (
           <>
-            <MetricsWidget 
-              goals={dailyGoals} 
+            <MetricsWidget
+              goals={dailyGoals}
               penalties={penalties}
               points={points}
               pointTransactions={pointTransactions}
@@ -592,6 +743,15 @@ function App() {
               penalties={penalties}
               points={points}
               pointTransactions={pointTransactions}
+            />
+            <DataSyncPanel
+              snapshot={stateSnapshot}
+              onImportData={handleDataImport}
+              onManualSync={handleManualSyncRequest}
+              androidSyncConfig={androidSyncConfig}
+              onConfigChange={updateAndroidSyncConfig}
+              lastSyncStatus={lastSyncStatus}
+              notify={notify}
             />
           </>
         );
